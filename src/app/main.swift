@@ -3,7 +3,9 @@
 //
 //   TravelMode                          normal launch
 //   TravelMode --snapshot out.png [--dark] [--demo]   render the window content to a PNG and exit
-//                                                      (--demo uses sample data, for the README)
+//                                                      (--demo uses sample data, for the README;
+//                                                      --away: not on the hotspot; --sheet: the
+//                                                      hotspot sheet instead of the window)
 import AppKit
 import SwiftUI
 
@@ -11,14 +13,20 @@ import SwiftUI
 
 enum Shell {
     @discardableResult
-    static func run(_ path: String, _ args: [String] = []) -> (status: Int32, out: String) {
+    static func run(_ path: String, _ args: [String] = [], input: String? = nil) -> (status: Int32, out: String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
+        let stdin = Pipe()
+        if input != nil { p.standardInput = stdin }
         do { try p.run() } catch { return (-1, error.localizedDescription) }
+        if let input = input {   // short text only (a name and a password), so this can't fill the pipe
+            stdin.fileHandleForWriting.write(Data(input.utf8))
+            try? stdin.fileHandleForWriting.close()
+        }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         let out = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -151,6 +159,9 @@ final class TravelModel: ObservableObject {
         var wifiMessage = "Checking…"
         var battery = ""
         var pluggedIn = false
+        var hotspot = ""                // name of the saved hotspot, "" = none saved
+        var hotspotReadable = true      // false: saved by another version, so its password can't be read
+        var hotspotRefused = false      // true: the hotspot refused the saved password at the last join
     }
 
     @Published private(set) var state = State()
@@ -175,15 +186,22 @@ final class TravelModel: ObservableObject {
         return nil
     }
 
+    @Published var showingHotspot = false
+    let hotspotForm = HotspotForm()
+
     var onMenuBarChange: ((Bool) -> Void)?
     var onChange: (() -> Void)?
 
     let tool: String
+    /// Keeps the saved hotspot in the login keychain and joins it. The password goes to it on
+    /// standard input and never comes back out.
+    let hotspotTool: String
     private var timer: Timer?
     private var refreshing = false
 
     init() {
         tool = Bundle.main.resourceURL!.appendingPathComponent("bin/travel-mode").path
+        hotspotTool = Bundle.main.resourceURL!.appendingPathComponent("bin/hotspot").path
         showInMenuBar = UserDefaults.standard.bool(forKey: "showInMenuBar")
     }
 
@@ -201,8 +219,14 @@ final class TravelModel: ObservableObject {
         }
     }
 
-    static func read(tool: String) -> State {
+    static func read(tool: String, hotspotTool: String) -> State {
         var s = State()
+        let saved = Shell.run(hotspotTool, ["status"])   // 0 = ready, 6 = unreadable, 7 = refused, 3 = none
+        if [0, 6, 7].contains(saved.status) {
+            s.hotspot = saved.out
+            s.hotspotReadable = saved.status != 6
+            s.hotspotRefused = saved.status == 7
+        }
         s.isOn = Shell.run(tool, ["is-on"]).status == 0
         if s.isOn { s.watching = Shell.run(tool, ["is-watching"]).status == 0 }
         let wifi = Shell.run(tool, ["wifi"]).out.components(separatedBy: "\t")
@@ -221,9 +245,9 @@ final class TravelModel: ObservableObject {
     func refresh() {
         guard !refreshing else { return }
         refreshing = true
-        let tool = self.tool
+        let tool = self.tool, hotspotTool = self.hotspotTool
         DispatchQueue.global(qos: .userInitiated).async {
-            let s = TravelModel.read(tool: tool)
+            let s = TravelModel.read(tool: tool, hotspotTool: hotspotTool)
             DispatchQueue.main.async {
                 self.refreshing = false
                 self.state = s
@@ -233,16 +257,16 @@ final class TravelModel: ObservableObject {
     }
 
     func refreshNow() {
-        state = TravelModel.read(tool: tool)
+        state = TravelModel.read(tool: tool, hotspotTool: hotspotTool)
         onChange?()
     }
 
     func loadDemo(away: Bool = false) { // sample data for README screenshots (away: not on the hotspot)
         state = away
             ? State(isOn: true, wifiState: "other", wifiMessage: "On Hotel Guest, not your iPhone hotspot",
-                    battery: "82%", pluggedIn: false)
+                    battery: "82%", pluggedIn: false, hotspot: "My iPhone")
             : State(isOn: true, wifiState: "hotspot", wifiMessage: "On your iPhone hotspot (My iPhone)",
-                    battery: "82%", pluggedIn: false)
+                    battery: "82%", pluggedIn: false, hotspot: "My iPhone")
     }
 
     func startTimer() {
@@ -250,6 +274,56 @@ final class TravelModel: ObservableObject {
     }
 
     func setOn(_ on: Bool) { perform([on ? "on" : "off"]) }
+
+    // MARK: Saved hotspot
+
+    func joinHotspot() { perform(["join"]) }
+
+    func beginHotspotSetup() {
+        hotspotForm.name = suggestedHotspotName
+        hotspotForm.password = ""
+        hotspotForm.problem = ""
+        hotspotForm.working = false
+        hotspotForm.showPassword = false
+        showingHotspot = true
+    }
+
+    /// A name to start the setup sheet with: the saved one, or the hotspot this Mac is on right now.
+    var suggestedHotspotName: String {
+        if !state.hotspot.isEmpty { return state.hotspot }
+        guard onHotspot else { return "" }
+        let wifiname = (tool as NSString).deletingLastPathComponent + "/wifiname"
+        let r = Shell.run(wifiname)
+        return r.status == 0 ? r.out : ""
+    }
+
+    /// Hands the name and password to the helper, which checks them and saves them in the keychain.
+    /// `done` gets nil, or one line saying what was wrong.
+    func saveHotspot(name: String, password: String, done: @escaping (String?) -> Void) {
+        let lines = [name, password]
+        guard !lines.contains(where: { $0.contains(where: \.isNewline) }) else {
+            return done("The name and the password are one line each.")
+        }
+        let helper = hotspotTool
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = Shell.run(helper, ["set"], input: lines.joined(separator: "\n") + "\n")
+            DispatchQueue.main.async {
+                self.refreshNow()
+                done(r.status == 0 ? nil : (r.out.isEmpty ? "Couldn't save the hotspot." : r.out))
+            }
+        }
+    }
+
+    func forgetHotspot(done: @escaping (String?) -> Void) {
+        let helper = hotspotTool
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = Shell.run(helper, ["forget"])
+            DispatchQueue.main.async {
+                self.refreshNow()
+                done(r.status == 0 ? nil : "Couldn't delete the saved hotspot. Delete \"Travel Mode hotspot\" in Keychain Access.")
+            }
+        }
+    }
 
     private func perform(_ args: [String]) {
         busy = true
@@ -267,9 +341,28 @@ final class TravelModel: ObservableObject {
 
     // Presentation helpers
     var onHotspot: Bool { state.wifiState == "hotspot" }
-    /// Travel Mode never joins a network itself: a script can't use a hotspot password that came
-    /// from iCloud, while the Wi-Fi menu (and macOS's own auto-join) can.
-    static let joinHint = "Join your iPhone hotspot from the Wi-Fi menu in the menu bar."
+    var hasHotspot: Bool { !state.hotspot.isEmpty }
+    /// The saved password can't be used as it is: unreadable here, or the hotspot refused it.
+    var hotspotNeedsPassword: Bool { hasHotspot && (!state.hotspotReadable || state.hotspotRefused) }
+    /// A hotspot is saved, its password is readable, and we aren't on it already.
+    var canJoin: Bool { hasHotspot && state.hotspotReadable && !onHotspot }
+    /// Travel Mode can't use a hotspot password that came from iCloud; only the Wi-Fi menu (and
+    /// macOS's own auto-join) can. It joins by itself only with a password saved here.
+    var joinHint: String? {
+        if onHotspot || canJoin { return nil }
+        return hasHotspot ? "Join your iPhone hotspot from the Wi-Fi menu in the menu bar."
+            : "Join it from the Wi-Fi menu in the menu bar, or save your hotspot below to join from here."
+    }
+    var hotspotCaption: String {
+        if !hasHotspot {
+            return "Save your iPhone hotspot's name and password, and Travel Mode can join it and rejoin it after a drop."
+        }
+        if !state.hotspotReadable { return "This version of Travel Mode can't read the saved password. Enter it again." }
+        if state.hotspotRefused {
+            return "Your iPhone refused the saved password, so Travel Mode can't join it. Enter it again, exactly as Settings > Personal Hotspot shows it."
+        }
+        return "While Travel Mode is on, it joins this hotspot when Wi-Fi drops."
+    }
     var lidLockBroken: Bool { state.isOn && !state.watching }
     var batterySymbol: String {
         if state.pluggedIn { return "battery.100.bolt" }
@@ -290,9 +383,11 @@ struct InfoRow: View {
     let title: String
     let value: String
     var detail: String? = nil
+    var actionTitle: String? = nil
+    var action: () -> Void = {}
 
     var body: some View {
-        HStack(alignment: detail == nil ? .center : .firstTextBaseline, spacing: 12) {
+        HStack(alignment: detail == nil && actionTitle == nil ? .center : .firstTextBaseline, spacing: 12) {
             Image(systemName: symbol)
                 .font(.system(size: 14, weight: .medium))
                 .foregroundColor(tint)
@@ -309,6 +404,11 @@ struct InfoRow: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                if let actionTitle = actionTitle {
+                    Button(actionTitle, action: action)
+                        .controlSize(.small)
+                        .padding(.top, 2)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -351,6 +451,85 @@ struct UpdateStatusLine: View {
     }
 }
 
+/// What the hotspot sheet is editing. (A plain observable object rather than @State: @State needs
+/// a compiler plug-in that the Xcode Command Line Tools don't include.)
+final class HotspotForm: ObservableObject {
+    @Published var name = ""
+    @Published var password = ""
+    @Published var problem = ""
+    @Published var working = false
+    @Published var showPassword = false
+}
+
+/// Asks for the hotspot's name and Wi-Fi password. The password leaves this sheet only towards the
+/// keychain helper, and is cleared here as soon as it has been handed over.
+struct HotspotSheet: View {
+    @ObservedObject var model: TravelModel
+    @ObservedObject var form: HotspotForm
+
+    private var cleanName: String { form.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var valid: Bool {
+        !cleanName.isEmpty && cleanName.utf8.count <= 32 && (8...63).contains(form.password.count)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Your iPhone hotspot").font(.headline)
+            Text("On your iPhone, open Settings > Personal Hotspot. It shows the Wi-Fi password, and the name other devices see.")
+                .font(.callout)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 8) {
+                TextField("Name, for example My iPhone", text: $form.name)
+                if form.showPassword {
+                    TextField("Wi-Fi password", text: $form.password)
+                } else {
+                    SecureField("Wi-Fi password", text: $form.password)
+                }
+                Toggle("Show password", isOn: $form.showPassword)
+                    .toggleStyle(.checkbox)
+                    .font(.callout)
+            }
+            .textFieldStyle(.roundedBorder)
+            .disableAutocorrection(true)
+            Text("Saved in your Mac's keychain, where only Travel Mode can read it. Change it here if you change it on the iPhone.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if !form.problem.isEmpty {
+                Text(form.problem).font(.callout).foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                if model.hasHotspot {
+                    Button("Forget Hotspot") {
+                        form.working = true
+                        model.forgetHotspot { failure in finish(failure) }
+                    }
+                }
+                Spacer()
+                if form.working { ProgressView().controlSize(.small) }
+                Button("Cancel") { form.password = ""; model.showingHotspot = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    form.working = true
+                    model.saveHotspot(name: cleanName, password: form.password) { failure in finish(failure) }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!valid)
+            }
+            .disabled(form.working)
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+
+    private func finish(_ failure: String?) {
+        form.working = false
+        form.password = ""
+        if let failure = failure { form.problem = failure } else { model.showingHotspot = false }
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var model: TravelModel
 
@@ -384,7 +563,10 @@ struct ContentView: View {
                         tint: model.onHotspot ? .green : .orange,
                         title: "Wi-Fi",
                         value: s.wifiMessage,
-                        detail: model.onHotspot ? nil : TravelModel.joinHint)
+                        detail: model.joinHint,
+                        actionTitle: model.canJoin ? "Join \(s.hotspot)" : nil,
+                        action: { model.joinHotspot() })
+                    .disabled(model.busy)
                 Divider().padding(.leading, 34)
                 InfoRow(symbol: model.batterySymbol,
                         tint: .secondary,
@@ -425,6 +607,27 @@ struct ContentView: View {
                     .toggleStyle(.switch)
             }
 
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        if model.hotspotNeedsPassword {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                        }
+                        Text(model.hasHotspot ? "Hotspot: \(s.hotspot)" : "Hotspot")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Text(model.hotspotCaption)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                Button(!model.hasHotspot ? "Set Up…" : (model.hotspotNeedsPassword ? "Enter Password…" : "Change…")) {
+                    model.beginHotspotSetup()
+                }
+            }
+
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Version \(UpdateCheck.currentVersion)")
@@ -437,6 +640,9 @@ struct ContentView: View {
         }
         .padding(20)
         .frame(minWidth: 380, idealWidth: 400, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .sheet(isPresented: $model.showingHotspot) {
+            HotspotSheet(model: model, form: model.hotspotForm)
+        }
     }
 }
 
@@ -499,7 +705,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Uninstall Travel Mode?"
-        alert.informativeText = "This turns Travel Mode off so your Mac sleeps normally again, removes its background helper and settings, and moves the app to the Trash."
+        alert.informativeText = "This turns Travel Mode off so your Mac sleeps normally again, removes its background helper, the saved hotspot and settings, and moves the app to the Trash."
         alert.addButton(withTitle: "Uninstall")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -549,6 +755,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.delegate = self
         window.setFrameAutosaveName("TravelModeMainWindow")
         if !window.setFrameUsingName("TravelModeMainWindow") { window.center() }
+        // A frame remembered from an older version may be too short for what the window shows now.
+        if let content = window.contentView {
+            let fit = content.fittingSize, now = window.contentLayoutRect.size
+            if now.height < fit.height || now.width < fit.width {
+                window.setContentSize(NSSize(width: max(now.width, fit.width), height: max(now.height, fit.height)))
+            }
+        }
     }
 
     func buildMainMenu() {
@@ -626,8 +839,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         func action(_ title: String, _ selector: Selector, key: String = "", target: AnyObject? = nil) {
             let item = NSMenuItem(title: title, action: selector, keyEquivalent: key)
             item.target = target ?? self
-            // Only Turn On/Off waits for a running change to finish.
-            item.isEnabled = !model.busy || selector != #selector(toggleFromMenu)
+            // Only Turn On/Off and Join wait for a running change to finish.
+            item.isEnabled = !model.busy || (selector != #selector(toggleFromMenu) && selector != #selector(joinFromMenu))
             menu.addItem(item)
         }
 
@@ -637,6 +850,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         info("Battery: \(s.battery)\(s.pluggedIn ? ", plugged in" : "")")
         menu.addItem(.separator())
         action(s.isOn ? "Turn Off" : "Turn On", #selector(toggleFromMenu))
+        if model.canJoin { action("Join \(s.hotspot)", #selector(joinFromMenu)) }
         menu.addItem(.separator())
         if let u = model.update { action("Version \(u.version) on GitHub…", #selector(openUpdatePage)) }
         action("Check for Updates…", #selector(checkForUpdatesNow))
@@ -646,6 +860,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc func toggleFromMenu() { model.setOn(!model.state.isOn) }
+    @objc func joinFromMenu() { model.joinHotspot() }
 
     // MARK: Updates
 
@@ -662,11 +877,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
 // MARK: - Snapshot (docs and checks)
 
-func snapshot(to path: String, dark: Bool, demo: Bool, away: Bool) -> Int32 {
+func snapshot(to path: String, dark: Bool, demo: Bool, away: Bool, sheet: Bool) -> Int32 {
     let model = TravelModel()
     if demo { model.loadDemo(away: away) } else { model.refreshNow() }
-    let host = NSHostingView(rootView: ContentView(model: model)
-        .frame(width: 400)
+    if sheet { model.hotspotForm.name = model.state.hotspot }
+    let content = sheet ? AnyView(HotspotSheet(model: model, form: model.hotspotForm))
+        : AnyView(ContentView(model: model).frame(width: 400))
+    let host = NSHostingView(rootView: content
         .background(Color(nsColor: .windowBackgroundColor)))
     host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     let size = host.fittingSize
@@ -703,7 +920,7 @@ if arguments.contains("--check-update") { // prints the result of one update che
 if let i = arguments.firstIndex(of: "--snapshot"), i + 1 < arguments.count {
     app.setActivationPolicy(.prohibited)
     exit(snapshot(to: arguments[i + 1], dark: arguments.contains("--dark"), demo: arguments.contains("--demo"),
-                  away: arguments.contains("--away")))
+                  away: arguments.contains("--away"), sheet: arguments.contains("--sheet")))
 }
 let delegate = AppDelegate()
 app.delegate = delegate

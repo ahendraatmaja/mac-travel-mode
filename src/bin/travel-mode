@@ -1,13 +1,14 @@
 #!/bin/bash
 # travel-mode: keep a Mac awake with the lid closed, lock the screen when the lid closes,
-# and check that Wi-Fi is on an iPhone Personal Hotspot.
+# check that Wi-Fi is on an iPhone Personal Hotspot, and rejoin a saved hotspot if Wi-Fi drops.
 #
 #   travel-mode on | off | toggle | status
 #   travel-mode wifi              -> "<state><TAB><message>", state = hotspot | other | off | none
-#   travel-mode log [n]           -> show the last n lid locks and Wi-Fi changes
-#
-# Travel Mode never joins a network itself: macOS does that (Wi-Fi menu, or System Settings >
-# Wi-Fi > Ask to join hotspots > Automatic). See the README.
+#   travel-mode hotspot           -> show the saved hotspot
+#   travel-mode hotspot set       -> save a hotspot: asks for its name and Wi-Fi password
+#   travel-mode hotspot forget    -> delete the saved hotspot
+#   travel-mode join              -> join the saved hotspot now
+#   travel-mode log [n]           -> show the last n lid locks, Wi-Fi changes and rejoin attempts
 set -u
 
 SELF="$(/usr/bin/readlink -f "$0" 2>/dev/null || echo "$0")"
@@ -19,9 +20,11 @@ LOG="$HOME/Library/Logs/travel-mode.log"
 HOTSPOT_ROUTER="172.20.10.1"   # iPhone / iPad Personal Hotspot always uses 172.20.10.0/28
 
 # Test hooks (used by test.sh only): TM_TEST=1 fakes "travel mode on", replays Wi-Fi states from
-# TM_TEST_WIFI (comma list, one per 10 s check), uses a simulated clock (2 s per loop), stops after
-# TM_TEST_TICKS loops, and keeps its files in TM_CONF_DIR / TM_LOG. Ignored when launchd runs the
-# real watcher.
+# TM_TEST_WIFI (comma list, one per 10 s check), takes TM_TEST_HOTSPOT as the saved hotspot's name
+# (TM_TEST_HOTSPOT_CODE=6: its password can't be read, 7: the hotspot refused it) and TM_TEST_JOIN as what a join attempt
+# answers ("<exit code>:<message>"), uses a simulated clock
+# (2 s per loop), stops after TM_TEST_TICKS loops, and keeps its files in TM_CONF_DIR / TM_LOG.
+# Ignored when launchd runs the real watcher.
 TM_TEST="${TM_TEST:-}"
 [ "${XPC_SERVICE_NAME:-}" = "$LABEL" ] && TM_TEST=""
 if [ -n "$TM_TEST" ]; then CONF_DIR="${TM_CONF_DIR:-$CONF_DIR}"; LOG="${TM_LOG:-$LOG}"; fi
@@ -45,6 +48,26 @@ wifi_dev() { /usr/sbin/networksetup -listallhardwareports | /usr/bin/awk '/Wi-Fi
 
 wifi_name() { # name of the Wi-Fi network we're on (shown, never stored), if the helper can read it
   [ -x "$BIN_DIR/wifiname" ] && "$BIN_DIR/wifiname" "$(wifi_dev)" 2>/dev/null
+}
+
+# The saved hotspot lives in the login keychain and only the `hotspot` helper reads it. This script
+# never sees the password, except to pass it from the keyboard to the helper in `hotspot set`.
+hotspot_name() { # prints the saved hotspot's name; 0 = ready, 3 = none saved, 6 = saved but the password
+                 # can't be read, 7 = saved but the hotspot refused the password at the last join
+  if [ -n "$TM_TEST" ]; then
+    [ -n "${TM_TEST_HOTSPOT:-}" ] || return 3
+    printf '%s\n' "$TM_TEST_HOTSPOT"; return "${TM_TEST_HOTSPOT_CODE:-0}"
+  fi
+  [ -x "$BIN_DIR/hotspot" ] || return 3
+  "$BIN_DIR/hotspot" status 2>/dev/null
+}
+
+hotspot_join() { # one attempt; prints "joined" or one line saying why not, and returns the helper's exit code
+  if [ -n "$TM_TEST" ]; then
+    local answer="${TM_TEST_JOIN:-0:joined}"
+    printf '%s\n' "${answer#*:}"; return "${answer%%:*}"
+  fi
+  "$BIN_DIR/hotspot" join "$(wifi_dev)" 2>/dev/null
 }
 
 set_sleep_disabled() { # 1 = stay awake with the lid closed, 0 = normal sleep (macOS asks for an admin password)
@@ -108,12 +131,24 @@ lock_now() { # prints what happened
   echo "could not lock the screen"; return 1
 }
 
+try_rejoin() { # $1 = attempt number. Logs the outcome; the helper's message never contains the password.
+  local out code
+  out=$(hotspot_join); code=$?
+  case "$code" in
+    0) tm_log "rejoin attempt $1: joined the saved hotspot" ;;
+    *) [ -n "$out" ] || out="couldn't join the saved hotspot"
+       tm_log "rejoin attempt $1: $out" ;;
+  esac
+}
+
 cmd_watch() { # run by launchd while travel mode is on; exits when it is off
   # Every 2 s: lock the screen when the lid closes.
-  # Every 10 s: note Wi-Fi changes in the log, so a drop and how long macOS took to rejoin show up
-  # there. It never joins a network: a script can't use a hotspot password that came from iCloud
-  # (networksetup fails with -3900), while macOS's own auto-join can.
-  local prev_lid="No" lid tick=0 state prev_state="" lost_at=0 now i seq
+  # Every 10 s: note Wi-Fi changes in the log. If a hotspot is saved and Wi-Fi is on but has no
+  # network, try to join the hotspot: first 10 s after the drop, then every 30 s for 5 minutes,
+  # then every 2 minutes. On another network, or with Wi-Fi switched off, it leaves things alone:
+  # that was your choice (or macOS's).
+  local prev_lid="No" lid tick=0 state prev_state="" lost_at=0 last_try=0 tries=0 gap now i seq
+  local saved warned=""
   while :; do
     is_on || exit 0
 
@@ -141,6 +176,28 @@ cmd_watch() { # run by launchd while travel mode is on; exits when it is off
           *)       tm_log "now on: $state" ;;
         esac
         [ "$state" = "none" ] || lost_at=0
+      fi
+      if [ "$state" = "none" ]; then
+        # No network when the watcher started counts as a drop too, just without a log line.
+        [ "$lost_at" -gt 0 ] || lost_at=$now
+        gap=30; [ "$tries" -ge 10 ] && gap=120
+        if [ $((now - lost_at)) -ge 10 ] && [ $((now - last_try)) -ge "$gap" ]; then
+          hotspot_name >/dev/null; saved=$?
+          # Refused last time: the password is probably wrong, so try only every 2 minutes.
+          if [ "$saved" -eq 7 ]; then
+            if [ "$last_try" -eq 0 ] || [ $((now - last_try)) -ge 120 ]; then saved=0; fi
+          fi
+          if [ "$saved" -eq 0 ]; then
+            tries=$((tries + 1)); last_try=$now
+            # In the background: a scan takes a few seconds and the lid lock must not wait for it.
+            if [ -n "$TM_TEST" ]; then try_rejoin "$tries"; else try_rejoin "$tries" & fi
+          elif [ "$saved" -eq 6 ] && [ -z "$warned" ]; then
+            warned=1
+            tm_log "can't rejoin: this version of Travel Mode can't read the saved hotspot password. Open Travel Mode and save the hotspot again."
+          fi
+        fi
+      else
+        tries=0; last_try=0
       fi
       prev_state=$state
     fi
@@ -200,10 +257,71 @@ cmd_wifi() {
   else printf 'other\t⚠︎ Not on your iPhone hotspot (another Wi-Fi network)\n'; fi
 }
 
+cmd_hotspot() {
+  local name code pw
+  case "${1:-}" in
+    "")
+      name=$(hotspot_name); code=$?
+      case "$code" in
+        0) echo "Saved hotspot: $name" ;;
+        6) echo "Saved hotspot: $name, but this version of Travel Mode can't read its password. Run: travel-mode hotspot set" ;;
+        7) echo "Saved hotspot: $name, but it refused the saved password. Run: travel-mode hotspot set" ;;
+        *) echo "No hotspot saved. Run: travel-mode hotspot set" ;;
+      esac ;;
+    set)
+      [ -t 0 ] || { echo "Run this in a terminal: it asks for the name and the password."; exit 2; }
+      echo "On your iPhone, Settings > Personal Hotspot shows both."
+      IFS= read -r -p "Hotspot name: " name || exit 1
+      IFS= read -r -s -p "Wi-Fi password (not shown): " pw || exit 1
+      echo
+      printf '%s\n%s\n' "$name" "$pw" | "$BIN_DIR/hotspot" set || exit 1
+      echo "Saved. Travel Mode joins $(hotspot_name) when Wi-Fi drops while it is on." ;;
+    forget)
+      "$BIN_DIR/hotspot" forget || { echo "Couldn't delete the saved hotspot."; exit 1; }
+      echo "Forgotten. Travel Mode no longer joins a hotspot itself." ;;
+    *) echo "Use: travel-mode hotspot [set | forget]"; exit 2 ;;
+  esac
+}
+
+cmd_join() {
+  local name code dev out i
+  name=$(hotspot_name); code=$?
+  case "$code" in
+    0|7) ;;
+    6) echo "This version of Travel Mode can't read the saved password. Save the hotspot again."; exit 1 ;;
+    *) echo "No hotspot saved yet."; exit 1 ;;
+  esac
+  dev=$(wifi_dev)
+  [ -n "$dev" ] || { echo "This Mac has no Wi-Fi."; exit 1; }
+  if /usr/sbin/networksetup -getairportpower "$dev" | /usr/bin/grep -q ': Off'; then
+    /usr/sbin/networksetup -setairportpower "$dev" on; /bin/sleep 2
+  fi
+  out=$(hotspot_join); code=$?
+  # An iPhone takes a few seconds to show its hotspot after the Personal Hotspot screen opens,
+  # and someone is waiting on this click: keep looking for about 20 seconds before giving up.
+  i=0
+  while [ "$code" -eq 4 ] && [ "$i" -lt 3 ]; do
+    i=$((i + 1))
+    out=$(hotspot_join); code=$?
+  done
+  case "$code" in
+    0) ;;
+    4) echo "$name isn't in range. On your iPhone, open Settings > Personal Hotspot and keep it open, then try again."; exit 1 ;;
+    *) [ -n "$out" ] || out="Couldn't join $name."
+       echo "$out"; exit 1 ;;
+  esac
+  for i in $(/usr/bin/seq 1 20); do
+    if cmd_wifi | /usr/bin/grep -q '^hotspot'; then echo "Joined $name"; return 0; fi
+    /bin/sleep 1
+  done
+  echo "Joined $name, but it isn't handing out an iPhone hotspot address. Is it really your iPhone?"; exit 1
+}
+
 cmd_uninstall() { # used by the app's "Uninstall Travel Mode…" (Travel Mode must already be off)
   watcher_stop
+  [ -x "$BIN_DIR/hotspot" ] && "$BIN_DIR/hotspot" forget
   # hotspot-name: the remembered hotspot from versions before 1.5
-  /bin/rm -f "$CONF_DIR/hotspot-name" "$LOG" "$LOG.tmp" "$HOME/Library/Logs/travel-mode.err.log"
+  /bin/rm -f "$CONF_DIR/hotspot-name" "$CONF_DIR/hotspot-refused" "$LOG" "$LOG.tmp" "$HOME/Library/Logs/travel-mode.err.log"
   /bin/rmdir "$CONF_DIR" 2>/dev/null || true
   local link="$HOME/.local/bin/travel-mode"
   if [ -L "$link" ] && [ "$(/usr/bin/readlink -f "$link")" = "$SELF" ]; then /bin/rm -f "$link"; fi
@@ -211,11 +329,12 @@ cmd_uninstall() { # used by the app's "Uninstall Travel Mode…" (Travel Mode mu
 
 cmd_status() {
   if is_on; then echo "Travel Mode: ON (lid close will not sleep)"; else echo "Travel Mode: OFF (normal sleep)"; fi
-  if watcher_running; then echo "Watcher:     on (locks the screen when the lid closes, logs Wi-Fi drops)"
+  if watcher_running; then echo "Watcher:     on (locks the screen when the lid closes, rejoins a saved hotspot)"
   elif is_on; then echo "Watcher:     NOT RUNNING: the lid won't lock. Turn Travel Mode off and on again."
   else echo "Watcher:     off"; fi
   echo "Wi-Fi:       $(cmd_wifi | /usr/bin/cut -f2)"
-  echo "Battery:    $(/usr/bin/pmset -g batt | /usr/bin/grep -Eo '[0-9]+%' | /usr/bin/head -1)"
+  echo "Hotspot:     $(cmd_hotspot)"
+  echo "Battery:     $(/usr/bin/pmset -g batt | /usr/bin/grep -Eo '[0-9]+%' | /usr/bin/head -1)"
 }
 
 case "${1:-status}" in
@@ -226,14 +345,14 @@ case "${1:-status}" in
   is-on)    is_on ;;
   is-watching) watcher_running ;;
   wifi)     cmd_wifi ;;
-  join|hotspot|networks)
-            echo "Travel Mode no longer joins networks. Join your iPhone hotspot from the Wi-Fi menu."; exit 2 ;;
+  hotspot)  shift; cmd_hotspot "${1:-}" ;;
+  join)     cmd_join ;;
   log)     n="${2:-20}"; case "$n" in ''|*[!0-9]*) n=20 ;; esac
             if [ -s "$LOG" ]; then /usr/bin/tail -n "$n" "$LOG" | strip_ctl; else echo "No events yet."; fi ;;
   _watch)   cmd_watch ;;
   _plist)   [ -n "$TM_TEST" ] || exit 2; write_plist && /bin/cat "$PLIST" ;;   # test.sh only
   _rewatch) if is_on; then watcher_start; fi ;;   # after an install or update: point the watcher at this copy
   _uninstall) if is_on; then echo "Turn Travel Mode off first."; exit 1; fi; cmd_uninstall ;;
-  -h|--help|help) /usr/bin/sed -n '2,10p' "$SELF" | /usr/bin/sed 's/^# \{0,1\}//' ;;
+  -h|--help|help) /usr/bin/sed -n '2,11p' "$SELF" | /usr/bin/sed 's/^# \{0,1\}//' ;;
   *) echo "Unknown command: $1 (try: travel-mode help)"; exit 2 ;;
 esac

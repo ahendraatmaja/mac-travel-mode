@@ -15,8 +15,9 @@ DMG="$ROOT/build/Travel-Mode-$VERSION.dmg"
 "$ROOT/build.sh"
 
 if [ -n "${SIGN_IDENTITY:-}" ]; then
-  for f in "$APP/Contents/Resources/bin/lockscreen" "$APP/Contents/Resources/bin/wifiname"; do
-    /usr/bin/codesign --force --options runtime --timestamp -s "$SIGN_IDENTITY" "$f"
+  for f in lockscreen wifiname hotspot; do
+    /usr/bin/codesign --force --options runtime --timestamp -s "$SIGN_IDENTITY" \
+      -i "io.github.ahendraatmaja.mac-travel-mode.$f" "$APP/Contents/Resources/bin/$f"
   done
   /usr/bin/codesign --force --options runtime --timestamp -s "$SIGN_IDENTITY" "$APP"
 fi

@@ -9,6 +9,12 @@ if /usr/bin/pmset -g | /usr/bin/grep -q 'SleepDisabled[[:space:]]*1'; then
     /usr/bin/osascript -e 'do shell script "/usr/bin/pmset -a disablesleep 0" with administrator privileges with prompt "Restore normal sleep before removing Travel Mode."'
   fi
 fi
+# The saved hotspot (name and password) in the login keychain
+if [ -x "$HOME/Applications/Travel Mode.app/Contents/Resources/bin/hotspot" ]; then
+  "$HOME/Applications/Travel Mode.app/Contents/Resources/bin/hotspot" forget || true
+else
+  /usr/bin/security delete-generic-password -s "io.github.ahendraatmaja.mac-travel-mode.hotspot" >/dev/null 2>&1 || true
+fi
 /bin/launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
 rm -rf "$HOME/Applications/Travel Mode.app" "$HOME/Library/Application Support/Travel Mode"

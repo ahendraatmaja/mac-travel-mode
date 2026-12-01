@@ -31,6 +31,10 @@ ARCHS=(-arch arm64 -arch x86_64 -mmacosx-version-min=13.0)
 "$RES/bin/lockscreen" --check
 /usr/bin/xcrun clang "${ARCHS[@]}" -fobjc-arc -O2 -o "$RES/bin/wifiname" "$ROOT/src/wifiname.m" \
   -framework Foundation -framework SystemConfiguration
+/usr/bin/xcrun clang "${ARCHS[@]}" -fobjc-arc -O2 -o "$RES/bin/hotspot" "$ROOT/src/hotspot.m" \
+  -framework Foundation -framework CoreWLAN -framework Security
+# The hotspot helper reads a password from the keychain, so no other program may load code into it.
+/usr/bin/codesign --force --options runtime -s - -i "$BUNDLE_ID.hotspot" "$RES/bin/hotspot" 2>/dev/null
 cp "$ROOT/src/bin/travel-mode" "$RES/bin/travel-mode"
 chmod +x "$RES/bin/travel-mode"
 cp "$ROOT/assets/TravelMode.icns" "$RES/AppIcon.icns"
